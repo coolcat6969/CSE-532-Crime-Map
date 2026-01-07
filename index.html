@@ -1,0 +1,274 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Crime Map (Advanced)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.3/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.3/dist/leaflet.js"></script>
+
+  <!-- Leaflet.heat -->
+  <script src="https://cdn.jsdelivr.net/gh/Leaflet/Leaflet.heat/dist/leaflet-heat.js"></script>
+
+  <!-- Bootstrap -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.2.3/dist/css/bootstrap.min.css"/>
+
+  <style>
+    html, body, #map { height: 100%; margin: 0; padding: 0; }
+    #sidebar {
+      position: absolute;
+      left: 10px;
+      top: 10px;
+      z-index: 1000;
+      background: white;
+      padding: 10px;
+      border-radius: 6px;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.2);
+      width: 300px;
+    }
+    #countBadge { font-weight: 600; }
+    .small-note { font-size: 0.85rem; color: #666; }
+    .control-row { margin-bottom: 0.5rem; }
+  </style>
+</head>
+
+<body>
+  <div id="sidebar" class="container-fluid">
+    <h5>Crime Dashboard</h5>
+
+    <div class="control-row">
+      <label class="form-label">Offense Type</label>
+      <select id="offenseFilter" class="form-select form-select-sm"></select>
+    </div>
+
+    <div class="control-row">
+      <label class="form-label">ZIP Code</label>
+      <input id="zipFilter" type="text" class="form-control form-control-sm" placeholder="Enter a zip code"/>
+      <div id="zipError" class="small-note text-danger"></div>
+    </div>
+
+    <div class="control-row">
+      <label class="form-label">Date range</label>
+      <div class="d-flex gap-1">
+        <input id="dateFrom" type="date" class="form-control form-control-sm"/>
+        <input id="dateTo" type="date" class="form-control form-control-sm"/>
+      </div>
+      <div class="small-note">Dates come from processed CSV.</div>
+    </div>
+
+    <div class="control-row">
+      <label class="form-label">Map mode</label>
+      <div class="form-check form-switch">
+        <input class="form-check-input" type="checkbox" id="toggleMarkers">
+        <label class="form-check-label" for="toggleMarkers">Show markers</label>
+      </div>
+      <div class="form-check form-switch mt-1">
+        <input class="form-check-input" type="checkbox" id="toggleHeat" checked>
+        <label class="form-check-label" for="toggleHeat">Show heatmap</label>
+      </div>
+    </div>
+
+    <div class="control-row">
+      <label class="form-label">Heat opacity / radius</label>
+      <input id="heatOpacity" type="range" min="0" max="1" step="0.05" value="0.6" />
+      <div class="d-flex justify-content-between small-note">
+        <span>Opacity</span><span id="opacityVal"></span>
+      </div>
+    </div>
+
+    <div class="control-row">
+      <label class="form-label">Heat radius</label>
+      <input id="heatRadius" type="range" min="6" max="30" step="1" value="12" />
+      <div class="d-flex justify-content-between small-note">
+        <span>Radius</span><span id="radiusVal"></span>
+      </div>
+    </div>
+
+    <div class="control-row d-flex gap-1">
+      <button id="btnApply" class="btn btn-primary btn-sm w-50">Apply</button>
+      <button id="btnReset" class="btn btn-outline-secondary btn-sm w-50">Reset</button>
+    </div>
+
+    <div class="control-row mt-2">
+      <div>Results: <span id="countBadge" class="badge bg-info">0</span></div>
+    </div>
+  </div>
+
+  <div id="map"></div>
+
+<script>
+(async function() {
+
+  // Limit heatmap size on page load
+  const INITIAL_LIMIT = 5000;
+
+  const map = L.map('map', { zoomControl: false })
+    .setView([38.2527, -85.7585], 12);
+
+  L.control.zoom({ position: "bottomright" }).addTo(map);
+
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap contributors'
+  }).addTo(map);
+
+  // UI elements
+  const offenseFilter = document.getElementById('offenseFilter');
+  const zipFilter = document.getElementById('zipFilter');
+  const zipError = document.getElementById('zipError');
+  const dateFrom = document.getElementById('dateFrom');
+  const dateTo = document.getElementById('dateTo');
+  const toggleMarkers = document.getElementById('toggleMarkers');
+  const toggleHeat = document.getElementById('toggleHeat');
+  const heatOpacity = document.getElementById('heatOpacity');
+  const heatRadius = document.getElementById('heatRadius');
+  const opacityVal = document.getElementById('opacityVal');
+  const radiusVal = document.getElementById('radiusVal');
+  const btnApply = document.getElementById('btnApply');
+  const btnReset = document.getElementById('btnReset');
+  const countBadge = document.getElementById('countBadge');
+
+  opacityVal.innerText = heatOpacity.value;
+  radiusVal.innerText = heatRadius.value;
+
+  heatOpacity.addEventListener('input', () => opacityVal.innerText = heatOpacity.value);
+  heatRadius.addEventListener('input', () => radiusVal.innerText = heatRadius.value);
+
+  // Load JSON data
+  const [pointsResp, optionsResp] = await Promise.all([
+    fetch("points.json"),
+    fetch("filter_options.json")
+  ]);
+
+  const points = await pointsResp.json();
+  const opts = await optionsResp.json();
+
+  // Dropdown population
+  function populateSelect(el, items) {
+    el.innerHTML = '<option value="All">All</option>';
+    items.forEach(v => {
+      const opt = document.createElement("option");
+      opt.value = v;
+      opt.text = v;
+      el.appendChild(opt);
+    });
+  }
+
+  populateSelect(offenseFilter, opts.offenses || []);
+ 
+  const validZips = new Set((opts.zips || []).map(z => z.trim()));
+
+  if (opts.date_min) dateFrom.value = opts.date_min;
+  if (opts.date_max) dateTo.value = opts.date_max;
+
+  // Map layers
+  let markersLayer = L.layerGroup().addTo(map);
+  let heatLayer = null;
+
+  function buildHeat(filtered) {
+    if (heatLayer) {
+      map.removeLayer(heatLayer);
+      heatLayer = null;
+    }
+
+    if (!toggleHeat.checked) return;
+
+    const heatData = filtered.map(p => [p.lat, p.lon, 0.6]);
+
+    heatLayer = L.heatLayer(heatData, {
+      radius: +heatRadius.value,
+      blur: Math.round(+heatRadius.value * 1.2),
+      maxZoom: 17,
+      opacity: +heatOpacity.value
+    }).addTo(map);
+  }
+
+  function buildMarkers(filtered) {
+    markersLayer.clearLayers();
+    if (!toggleMarkers.checked) return;
+
+    filtered.forEach(p => {
+      const popup = `
+        <b>Offense:</b> ${p.offense_classification}<br>
+        <b>Date:</b> ${p.date_occurred}<br>
+        <b>Address:</b> ${p.block_address}<br>
+        <b>ZIP:</b> ${p.zip_code}
+      `;
+      markersLayer.addLayer(L.marker([p.lat, p.lon]).bindPopup(popup));
+    });
+  }
+
+  function filterPoints() {
+    const offenseVal = offenseFilter.value;
+    const zipVal = zipFilter.value;
+    const fromVal = dateFrom.value;
+    const toVal = dateTo.value;
+
+    return points.filter(p => {
+      if (offenseVal !== "All" && p.offense_classification !== offenseVal) return false;
+      if (zipVal && p.zip_code !== zipVal) return false;
+      if (fromVal && p.date_occurred < fromVal) return false;
+      if (toVal && p.date_occurred > toVal) return false;
+      return true;
+    });
+  }
+
+  function applyAll() {
+    zipError.textContent = "";
+
+    const rawZip = zipFilter.value.trim();
+    let zipVal = "";
+
+    if (rawZip) {
+      const zip5 = rawZip.split(/\s+/)[0];
+
+      if (!/^\d{5}$/.test(zip5) || !validZips.has(zip5)) {
+        zipError.textContent = "Please enter a valid ZIP code for the Louisville-Metro area.";
+        countBadge.innerText = "0";
+
+        markersLayer.clearLayers();
+        if (heatLayer) {
+          map.removeLayer(heatLayer);
+          heatLayer = null;
+        }
+        return;
+      }
+
+      zipVal = zip5;
+    }
+
+    const results = filterPoints(zipVal);
+    countBadge.innerText = results.length;
+
+    buildHeat(results);
+    buildMarkers(results);
+  }
+
+  btnApply.addEventListener("click", applyAll);
+
+  btnReset.addEventListener("click", () => {
+    offenseFilter.value = "All";
+    zipFilter.value = "";
+    zipError.textContent = "";
+    dateFrom.value = opts.date_min || "";
+    dateTo.value = opts.date_max || "";
+    toggleMarkers.checked = false;
+    toggleHeat.checked = true;
+    heatOpacity.value = 0.6;
+    heatRadius.value = 12;
+    applyAll();
+  });
+
+  // INITIAL LOAD — LIMIT TO FIRST 5,000 POINTS
+  const initialSlice = points.slice(0, INITIAL_LIMIT);
+  countBadge.innerText = initialSlice.length;
+
+  buildHeat(initialSlice);
+  // markers remain off initially
+
+})();
+</script>
+</body>
+</html>
